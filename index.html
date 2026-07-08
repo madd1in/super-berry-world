@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Super Berry World</title>
+<style>
+  html,body{margin:0;padding:0;background:#1a1a2e;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100%;font-family:'Courier New',monospace;}
+  canvas{image-rendering:pixelated;border:4px solid #16213e;box-shadow:0 0 40px rgba(0,0,0,.6);max-width:100%;}
+  #wrap{text-align:center;}
+  h1{color:#ffd93d;letter-spacing:3px;margin:10px 0 4px;text-shadow:2px 2px 0 #c44;}
+  p{color:#aaa;margin:6px 0 12px;font-size:13px;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <h1>SUPER BERRY WORLD</h1>
+  <p>Arrows / WASD to move &middot; Space or Up to jump &middot; Stomp enemies &middot; Reach the flag!</p>
+  <canvas id="game" width="800" height="480"></canvas>
+</div>
+<script>
+"use strict";
+const cvs = document.getElementById("game");
+const ctx = cvs.getContext("2d");
+const TILE = 32;
+
+// ---------------- Level ----------------
+// Legend: X ground, B brick, ? coin block, o coin, E walker enemy, F flyer,
+//         P player start, G goal flag, ^ spikes, - platform, | pillar
+const LEVEL = [
+"................................................................................................",
+"................................................................................................",
+"..........o.o.o.................o.o.....................oooo...................................G",
+".........................?..............B?B.....................F..............................",
+"....................---.......................---....................o.o.o....................|",
+"..............?..............o.o..........................--- ..............---...............|",
+"........---........................E...........o..o...........................................|",
+"...P..........E.........---......BBBB.......E.......E...........E....E...........E.E..........|",
+"XXXXXXXXXXXXXXX..XXXXXXXXXXXXXXXXXXXXXX...XXXXXXXXXXXXXXXXX..XXXXXXXXXXXXXX^^XXXXXXXXXXXXXXXXXX",
+"XXXXXXXXXXXXXXX..XXXXXXXXXXXXXXXXXXXXXX...XXXXXXXXXXXXXXXXX..XXXXXXXXXXXXXX^^XXXXXXXXXXXXXXXXXX"
+];
+// Normalize row lengths: pad with air, ground rows with solid ground
+const MAXLEN = Math.max.apply(null, LEVEL.map(r => r.length));
+for (let i = 0; i < LEVEL.length; i++) {
+  LEVEL[i] = LEVEL[i].padEnd(MAXLEN, i >= LEVEL.length - 2 ? "X" : ".");
+}
+const ROWS = LEVEL.length, COLS = MAXLEN;
+const WORLD_W = COLS * TILE, WORLD_H = ROWS * TILE;
+
+let tiles, coins, enemies, player, camX, score, lives, state, winTimer, time;
+
+function solidAt(c, r) {
+  if (c < 0 || c >= COLS) return true;
+  if (r < 0) return false;
+  if (r >= ROWS) return false;
+  const t = tiles[r][c];
+  return t === "X" || t === "B" || t === "?" || t === "-" || t === "|" || t === "U";
+}
+function oneWay(c, r) {
+  if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return false;
+  return tiles[r][c] === "-";
+}
+function spikeAt(c, r) {
+  if (r < 0 || r >= ROWS || c < 0 || c >= COLS) return false;
+  return tiles[r][c] === "^";
+}
+
+function reset(full) {
+  tiles = LEVEL.map(row => row.split(""));
+  coins = [];
+  enemies = [];
+  let px = 100, py = 100, gx = WORLD_W - 60;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const ch = tiles[r][c];
+    if (ch === "o") { coins.push({x:c*TILE+16, y:r*TILE+16, got:false, bob:Math.random()*6}); tiles[r][c]="."; }
+    else if (ch === "E") { enemies.push({type:"walk", x:c*TILE, y:r*TILE, w:28, h:24, dir:-1, vx:0, vy:0, dead:0}); tiles[r][c]="."; }
+    else if (ch === "F") { enemies.push({type:"fly", x:c*TILE, y:r*TILE, w:28, h:22, baseY:r*TILE, t:Math.random()*6, dead:0}); tiles[r][c]="."; }
+    else if (ch === "P") { px=c*TILE; py=r*TILE-40; tiles[r][c]="."; }
+    else if (ch === "G") { gx=c*TILE; tiles[r][c]="."; }
+  }
+  player = {x:px, y:py, w:22, h:30, vx:0, vy:0, onGround:false, face:1, jumpHeld:false, inv:0, runT:0, goalX:gx};
+  camX = 0;
+  if (full) { score = 0; lives = 3; }
+  state = "play"; winTimer = 0;
+}
+reset(true);
+time = 0;
+
+// ---------------- Input ----------------
+const keys = {};
+addEventListener("keydown", e => {
+  if (["ArrowLeft","ArrowRight","ArrowUp","Space"].includes(e.code)) e.preventDefault();
+  keys[e.code] = true;
+  if ((state === "dead" || state === "win" || state === "gameover") && (e.code === "Space" || e.code === "Enter")) {
+    if (state === "gameover" || state === "win") reset(true); else reset(false);
+  }
+});
+addEventListener("keyup", e => keys[e.code] = false);
+const left = () => keys.ArrowLeft || keys.KeyA;
+const right = () => keys.ArrowRight || keys.KeyD;
+const jump = () => keys.ArrowUp || keys.KeyW || keys.Space;
+
+// ---------------- Physics ----------------
+function moveEntity(e) {
+  // horizontal
+  e.x += e.vx;
+  let l = Math.floor(e.x / TILE), rr = Math.floor((e.x + e.w - 1) / TILE);
+  let t = Math.floor(e.y / TILE), b = Math.floor((e.y + e.h - 1) / TILE);
+  for (let r = t; r <= b; r++) {
+    if (e.vx > 0 && solidAt(rr, r) && !oneWay(rr, r)) { e.x = rr * TILE - e.w; e.vx = 0; e.hitWall = true; }
+    else if (e.vx < 0 && solidAt(l, r) && !oneWay(l, r)) { e.x = (l + 1) * TILE; e.vx = 0; e.hitWall = true; }
+    l = Math.floor(e.x / TILE); rr = Math.floor((e.x + e.w - 1) / TILE);
+  }
+  // vertical
+  e.y += e.vy;
+  e.onGround = false;
+  l = Math.floor(e.x / TILE); rr = Math.floor((e.x + e.w - 1) / TILE);
+  t = Math.floor(e.y / TILE); b = Math.floor((e.y + e.h - 1) / TILE);
+  for (let c = l; c <= rr; c++) {
+    if (e.vy > 0 && solidAt(c, b)) {
+      const isOne = oneWay(c, b);
+      const prevBottom = e.y + e.h - e.vy;
+      if (!isOne || prevBottom <= b * TILE + 1) { e.y = b * TILE - e.h; e.vy = 0; e.onGround = true; }
+    } else if (e.vy < 0 && solidAt(c, t) && !oneWay(c, t)) {
+      e.y = (t + 1) * TILE; e.vy = 0;
+      if (e === player && tiles[t] && tiles[t][c] === "?") { tiles[t][c] = "U"; score += 100; pops.push({x:c*TILE+16, y:t*TILE-8, t:0}); }
+    }
+    t = Math.floor(e.y / TILE); b = Math.floor((e.y + e.h - 1) / TILE);
+  }
+}
+
+const pops = []; // coin pop animations
+
+// ---------------- Update ----------------
+function update() {
+  time += 1/60;
+  if (state !== "play") return;
+
+  // player control
+  const ACC = 0.55, MAXV = 4.4, FRICT = 0.82;
+  if (left())  { player.vx -= ACC; player.face = -1; }
+  if (right()) { player.vx += ACC; player.face = 1; }
+  if (!left() && !right()) player.vx *= FRICT;
+  player.vx = Math.max(-MAXV, Math.min(MAXV, player.vx));
+  if (Math.abs(player.vx) < 0.05) player.vx = 0;
+  player.runT += Math.abs(player.vx) * 0.05;
+
+  if (jump() && player.onGround && !player.jumpHeld) { player.vy = -11.5; player.jumpHeld = true; }
+  if (!jump()) player.jumpHeld = false;
+  if (!jump() && player.vy < -4) player.vy = -4; // variable jump height
+  player.vy += 0.6;
+  if (player.vy > 13) player.vy = 13;
+  moveEntity(player);
+  if (player.x < 0) player.x = 0;
+  if (player.inv > 0) player.inv--;
+
+  // fell in pit or hit spikes
+  const pc1 = Math.floor(player.x / TILE), pc2 = Math.floor((player.x + player.w - 1) / TILE);
+  const pb = Math.floor((player.y + player.h) / TILE);
+  if (player.y > WORLD_H + 100 || spikeAt(pc1, pb) || spikeAt(pc2, pb)) return die();
+
+  // coins
+  for (const c of coins) {
+    if (!c.got && Math.abs(player.x + player.w/2 - c.x) < 22 && Math.abs(player.y + player.h/2 - c.y) < 24) {
+      c.got = true; score += 50; pops.push({x:c.x, y:c.y, t:0});
+    }
+  }
+
+  // enemies
+  for (const en of enemies) {
+    if (en.dead) { en.dead++; continue; }
+    if (en.type === "walk") {
+      en.hitWall = false;
+      en.vx = 1.2 * en.dir;
+      en.vy += 0.6; if (en.vy > 13) en.vy = 13;
+      // turn at walls and ledges
+      const ahead = en.dir > 0 ? Math.floor((en.x + en.w + 2) / TILE) : Math.floor((en.x - 2) / TILE);
+      const below = Math.floor((en.y + en.h + 4) / TILE);
+      moveEntity(en);
+      if (en.hitWall || (en.onGround && !solidAt(ahead, below))) en.dir *= -1;
+    } else {
+      en.t += 0.04;
+      en.y = en.baseY + Math.sin(en.t * 2) * 56;
+    }
+    // collision with player
+    if (rectHit(player, en)) {
+      if (player.vy > 0 && player.y + player.h - en.y < 18) {
+        en.dead = 1; score += 200; player.vy = -8;
+      } else if (player.inv === 0) return die();
+    }
+  }
+
+  // pops
+  for (const p of pops) p.t++;
+  while (pops.length && pops[0].t > 30) pops.shift();
+
+  // camera
+  const target = player.x + player.w/2 - cvs.width/2;
+  camX += (target - camX) * 0.12;
+  camX = Math.max(0, Math.min(WORLD_W - cvs.width, camX));
+
+  // goal
+  if (player.x + player.w > player.goalX - 6) { state = "win"; }
+}
+
+function rectHit(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+function die() {
+  lives--;
+  state = lives <= 0 ? "gameover" : "dead";
+}
+
+// ---------------- Drawing ----------------
+function draw() {
+  const W = cvs.width, H = cvs.height;
+  // sky gradient
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#7ec8ff"); g.addColorStop(1, "#cfeaff");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // parallax hills & clouds
+  ctx.save();
+  ctx.translate(-camX * 0.3, 0);
+  ctx.fillStyle = "#a8de9c";
+  for (let i = 0; i < 14; i++) {
+    const hx = i * 420, hw = 300, hh = 110 + (i % 3) * 40;
+    ctx.beginPath(); ctx.ellipse(hx + hw/2, H - 64, hw/2, hh, 0, Math.PI, 0); ctx.fill();
+  }
+  ctx.restore();
+  ctx.save();
+  ctx.translate(-camX * 0.5, 0);
+  ctx.fillStyle = "rgba(255,255,255,0.9)";
+  for (let i = 0; i < 20; i++) {
+    const cx = i * 340 + (i % 4) * 60, cy = 50 + (i % 5) * 28;
+    cloud(cx, cy);
+  }
+  ctx.restore();
+
+  ctx.save();
+  ctx.translate(-Math.round(camX), 0);
+
+  // tiles
+  const c0 = Math.floor(camX / TILE), c1 = Math.ceil((camX + W) / TILE);
+  for (let r = 0; r < ROWS; r++) for (let c = c0; c <= c1 && c < COLS; c++) {
+    const t = tiles[r][c], x = c * TILE, y = r * TILE;
+    if (t === "X") {
+      const grassTop = !solidAt(c, r - 1);
+      ctx.fillStyle = "#b0713c"; ctx.fillRect(x, y, TILE, TILE);
+      ctx.fillStyle = "rgba(0,0,0,0.12)";
+      ctx.fillRect(x+4, y+10, 8, 6); ctx.fillRect(x+18, y+20, 9, 6);
+      if (grassTop) { ctx.fillStyle = "#4caf50"; ctx.fillRect(x, y, TILE, 10); ctx.fillStyle = "#66d16a"; ctx.fillRect(x, y, TILE, 4); }
+    } else if (t === "B") {
+      ctx.fillStyle = "#c0562e"; ctx.fillRect(x, y, TILE, TILE);
+      ctx.strokeStyle = "#8c3a1c"; ctx.lineWidth = 2;
+      ctx.strokeRect(x+1, y+1, TILE-2, TILE-2);
+      ctx.beginPath(); ctx.moveTo(x, y+16); ctx.lineTo(x+TILE, y+16); ctx.moveTo(x+16, y); ctx.lineTo(x+16, y+16); ctx.stroke();
+    } else if (t === "?") {
+      ctx.fillStyle = "#ffb703"; ctx.fillRect(x, y, TILE, TILE);
+      ctx.strokeStyle = "#c47f00"; ctx.lineWidth = 3; ctx.strokeRect(x+2, y+2, TILE-4, TILE-4);
+      ctx.fillStyle = "#7a4c00"; ctx.font = "bold 20px monospace"; ctx.textAlign = "center";
+      ctx.fillText("?", x + TILE/2, y + TILE - 9);
+    } else if (t === "U") {
+      ctx.fillStyle = "#9c6b3f"; ctx.fillRect(x, y, TILE, TILE);
+      ctx.strokeStyle = "#6e4a29"; ctx.lineWidth = 3; ctx.strokeRect(x+2, y+2, TILE-4, TILE-4);
+    } else if (t === "-") {
+      ctx.fillStyle = "#8d5a2b"; ctx.fillRect(x, y, TILE, 10);
+      ctx.fillStyle = "#66d16a"; ctx.fillRect(x, y, TILE, 4);
+    } else if (t === "|") {
+      ctx.fillStyle = "#9aa3ad"; ctx.fillRect(x + 6, y, TILE - 12, TILE);
+    } else if (t === "^") {
+      ctx.fillStyle = "#c9cdd3";
+      ctx.beginPath();
+      ctx.moveTo(x, y + TILE); ctx.lineTo(x + 8, y + 6); ctx.lineTo(x + 16, y + TILE);
+      ctx.lineTo(x + 24, y + 6); ctx.lineTo(x + TILE, y + TILE); ctx.closePath(); ctx.fill();
+    }
+  }
+
+  // goal flag
+  const gx = player.goalX;
+  ctx.fillStyle = "#e8e8e8"; ctx.fillRect(gx, 2 * TILE, 6, WORLD_H - 4 * TILE);
+  ctx.fillStyle = "#ff4757";
+  const wave = Math.sin(time * 4) * 4;
+  ctx.beginPath(); ctx.moveTo(gx + 6, 2 * TILE + 4);
+  ctx.lineTo(gx + 60 + wave, 2 * TILE + 20); ctx.lineTo(gx + 6, 2 * TILE + 38); ctx.closePath(); ctx.fill();
+
+  // coins
+  for (const c of coins) if (!c.got) {
+    const bob = Math.sin(time * 3 + c.bob) * 3;
+    const sq = Math.abs(Math.sin(time * 2 + c.bob));
+    ctx.fillStyle = "#ffd93d";
+    ctx.beginPath(); ctx.ellipse(c.x, c.y + bob, 7 * (0.4 + 0.6 * sq), 9, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#c99b00"; ctx.lineWidth = 2; ctx.stroke();
+  }
+  // coin pops
+  ctx.fillStyle = "#ffd93d"; ctx.font = "bold 14px monospace"; ctx.textAlign = "center";
+  for (const p of pops) { ctx.globalAlpha = 1 - p.t / 30; ctx.fillText("+", p.x, p.y - p.t * 1.5); }
+  ctx.globalAlpha = 1;
+
+  // enemies
+  for (const en of enemies) {
+    if (en.dead > 20) continue;
+    const squash = en.dead ? 0.3 : 1;
+    const ex = en.x, ey = en.y + en.h * (1 - squash);
+    if (en.type === "walk") {
+      ctx.fillStyle = "#8e44ad";
+      ctx.beginPath(); ctx.ellipse(ex + en.w/2, ey + en.h * squash * 0.55, en.w/2, en.h * squash * 0.55, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = "#6c3483"; ctx.fillRect(ex + 3, ey + en.h * squash - 5, 8, 5); ctx.fillRect(ex + en.w - 11, ey + en.h * squash - 5, 8, 5);
+    } else {
+      ctx.fillStyle = "#e67e22";
+      ctx.beginPath(); ctx.ellipse(ex + en.w/2, ey + en.h/2, en.w/2, en.h/2, 0, 0, 7); ctx.fill();
+      const flap = Math.sin(time * 12) * 6;
+      ctx.fillStyle = "#fdebd0";
+      ctx.beginPath(); ctx.ellipse(ex + 2, ey + 6 + flap, 9, 4, -0.5, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(ex + en.w - 2, ey + 6 + flap, 9, 4, 0.5, 0, 7); ctx.fill();
+    }
+    if (!en.dead) {
+      ctx.fillStyle = "#fff";
+      ctx.beginPath(); ctx.arc(ex + en.w/2 - 6, ey + 8, 4, 0, 7); ctx.arc(ex + en.w/2 + 6, ey + 8, 4, 0, 7); ctx.fill();
+      ctx.fillStyle = "#222";
+      ctx.beginPath(); ctx.arc(ex + en.w/2 - 6, ey + 9, 2, 0, 7); ctx.arc(ex + en.w/2 + 6, ey + 9, 2, 0, 7); ctx.fill();
+    }
+  }
+
+  // player (Berry — a round red hero with a leaf cap)
+  if (!(player.inv > 0 && Math.floor(player.inv / 4) % 2)) drawPlayer();
+
+  ctx.restore();
+
+  // HUD
+  ctx.fillStyle = "rgba(0,0,0,0.45)"; ctx.fillRect(0, 0, W, 34);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 16px monospace"; ctx.textAlign = "left";
+  ctx.fillText("SCORE " + score, 14, 23);
+  ctx.textAlign = "right";
+  ctx.fillText("LIVES " + "❤".repeat(Math.max(0, lives)), W - 14, 23);
+
+  if (state !== "play") overlay();
+}
+
+function drawPlayer() {
+  const p = player;
+  const cx = p.x + p.w/2, bottom = p.y + p.h;
+  const runBounce = p.onGround && Math.abs(p.vx) > 0.5 ? Math.abs(Math.sin(p.runT * 4)) * 3 : 0;
+  // legs
+  ctx.fillStyle = "#2e4057";
+  const step = Math.sin(p.runT * 4) * 5 * (Math.abs(p.vx) > 0.5 ? 1 : 0);
+  ctx.fillRect(cx - 8 + step, bottom - 8, 7, 8);
+  ctx.fillRect(cx + 1 - step, bottom - 8, 7, 8);
+  // body (berry)
+  ctx.fillStyle = "#e63946";
+  ctx.beginPath(); ctx.ellipse(cx, bottom - 16 - runBounce, 12, 13, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#ff6b6b";
+  ctx.beginPath(); ctx.ellipse(cx - 4, bottom - 20 - runBounce, 4, 5, 0, 0, 7); ctx.fill();
+  // leaf cap
+  ctx.fillStyle = "#2ecc71";
+  ctx.beginPath();
+  ctx.ellipse(cx + 6 * player.face, bottom - 30 - runBounce, 8, 4, 0.5 * player.face, 0, 7); ctx.fill();
+  ctx.fillStyle = "#27ae60"; ctx.fillRect(cx - 2, bottom - 32 - runBounce, 4, 5);
+  // eyes
+  const ex = cx + 4 * p.face;
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(ex - 4, bottom - 19 - runBounce, 3.5, 0, 7); ctx.arc(ex + 4, bottom - 19 - runBounce, 3.5, 0, 7); ctx.fill();
+  ctx.fillStyle = "#222";
+  ctx.beginPath(); ctx.arc(ex - 3 + p.face, bottom - 19 - runBounce, 1.8, 0, 7); ctx.arc(ex + 5 + p.face, bottom - 19 - runBounce, 1.8, 0, 7); ctx.fill();
+}
+
+function cloud(x, y) {
+  ctx.beginPath();
+  ctx.arc(x, y, 16, 0, 7); ctx.arc(x + 18, y - 8, 14, 0, 7); ctx.arc(x + 36, y, 16, 0, 7);
+  ctx.fill();
+}
+
+function overlay() {
+  ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(0, 0, cvs.width, cvs.height);
+  ctx.textAlign = "center"; ctx.fillStyle = "#fff";
+  ctx.font = "bold 40px monospace";
+  const msg = state === "win" ? "YOU WIN!" : state === "gameover" ? "GAME OVER" : "OUCH!";
+  ctx.fillStyle = state === "win" ? "#ffd93d" : "#ff6b6b";
+  ctx.fillText(msg, cvs.width/2, cvs.height/2 - 20);
+  ctx.fillStyle = "#fff"; ctx.font = "18px monospace";
+  if (state === "win") ctx.fillText("Final score: " + score, cvs.width/2, cvs.height/2 + 14);
+  ctx.fillText("Press SPACE to " + (state === "dead" ? "retry" : "play again"), cvs.width/2, cvs.height/2 + 46);
+}
+
+// ---------------- Loop ----------------
+function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
